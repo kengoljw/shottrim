@@ -505,52 +505,63 @@ def find_toolbar_bottom(img_np, max_scan=150, mode_thresh=12,
 
 
 def find_content_by_variance(img_np, threshold=12):
-    """用自适应阈值的逐列/逐行标准差找内容边界。
+    """用局部方差 + 形态学 + 连通区域分析找照片边界。
 
     原理：
-    - 纯色留白行/列：标准差很小（几乎没有颜色变化）
-    - 内容行/列：标准差明显大（有照片、边框、文字）
-    - 阈值取"全部列/行标准差中位数"的一定比例，自适应不同内容
-    - 从左右两侧向内扫描，跳过连续的低标准差区域
+    1. 计算局部方差（5x5 邻域）
+       —— 照片内部：颜色变化大，方差高
+       —— 按钮/文字内部：颜色均匀，方差低
+    2. 用高阈值只保留方差高的区域（照片主体）
+    3. 形态学闭运算填充照片内部空隙
+    4. 连通区域分析只保留最大块
 
     优点：
-    - 不依赖背景色具体值
-    - 浅色深色背景都适用
-    - 照片内有白色衣服也不怕（看的是变化幅度）
+    - 局部方差能区分照片（高方差）和按钮内部（低方差）
+    - 形态学操作连接照片内部的空隙
+    - 连通区域分析排除按钮等小碎片
     """
+    from scipy import ndimage
     h, w = img_np.shape[:2]
     if h < 20 or w < 20:
         return (0, 0, w, h)
 
     gray = np.mean(img_np.astype(np.float32), axis=2)
-    col_std = gray.std(axis=0)
-    row_std = gray.std(axis=1)
 
-    # 自适应阈值：取中位数的一定比例（至少 threshold）
-    col_thr = max(threshold, float(np.median(col_std)) * 0.35)
-    row_thr = max(threshold, float(np.median(row_std)) * 0.35)
+    # 计算局部方差（5x5 邻域）
+    kernel = np.ones((5, 5), dtype=np.float32) / 25.0
+    local_mean = ndimage.convolve(gray, kernel, mode="nearest")
+    local_var = ndimage.convolve(gray ** 2, kernel, mode="nearest") - local_mean ** 2
+    local_std = np.sqrt(np.maximum(local_var, 0))
 
-    def scan(arr, thr, limit=None):
-        """从两端向内扫描，返回内容段的起止。"""
-        n = len(arr)
-        if limit is None:
-            limit = n
-        # 左边：跳过连续的低值区
-        lo = 0
-        while lo < limit and arr[lo] <= thr:
-            lo += 1
-        # 右边
-        hi = n - 1
-        while hi >= 0 and arr[hi] <= thr:
-            hi -= 1
-        return lo, hi + 1
+    # 高阈值：只保留方差高的区域（照片主体）
+    thr = np.median(local_std) * 1.5
+    mask = (local_std > thr).astype(np.uint8)
 
-    x0, x1 = scan(col_std, col_thr)
-    y0, y1 = scan(row_std, row_thr)
+    # 形态学闭运算：填充照片内部空隙
+    mask = ndimage.binary_closing(mask, structure=np.ones((15, 15)))
+
+    # 连通区域分析
+    labeled, num = ndimage.label(mask)
+    if num == 0:
+        return (0, 0, w, h)
+
+    # 找最大的连通区域
+    sizes = ndimage.sum(mask, labeled, range(1, num + 1))
+    largest = int(np.argmax(sizes)) + 1
+    largest_mask = (labeled == largest)
+
+    # 如果最大区域太小，退回全图
+    if sizes[largest - 1] < w * h * 0.1:
+        return (0, 0, w, h)
+
+    # 找最大区域的边界
+    ys, xs = np.nonzero(largest_mask)
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
 
     if x1 - x0 < 10 or y1 - y0 < 10:
         return (0, 0, w, h)
-    return (int(x0), int(y0), int(x1), int(y1))
+    return (x0, y0, x1, y1)
 
 
 
@@ -942,8 +953,14 @@ def do_capture(args):
 
     if snapshot is not None:
         # 使用预先截取的快照：保留网页下拉框等瞬时 UI 状态
-        img = snapshot.crop((l - snapshot_origin[0], t - snapshot_origin[1],
-                             r - snapshot_origin[0], b - snapshot_origin[1]))
+        _cl = l - snapshot_origin[0]
+        _ct = t - snapshot_origin[1]
+        _cr = r - snapshot_origin[0]
+        _cb = b - snapshot_origin[1]
+        _log("快照裁剪: 选区(%d,%d)-(%d,%d) 原点(%d,%d) 快照内(%d,%d)-(%d,%d) 快照尺寸=%s" % (
+            l, t, r, b, snapshot_origin[0], snapshot_origin[1],
+            _cl, _ct, _cr, _cb, snapshot.size))
+        img = snapshot.crop((_cl, _ct, _cr, _cb))
     else:
         img = mss.MSS().grab({"left": l, "top": t, "width": r - l, "height": b - t})
         img = Image.frombytes("RGB", (r - l, b - t), img.rgb)
