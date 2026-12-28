@@ -8,6 +8,10 @@ __pycache__/
 *.log
 shottrim.log
 
+# 运行时生成的配置文件与自启脚本（install-autostart 时生成）
+shottrim.json
+shottrim_daemon.vbs
+
 # 其他
 nul
 *.tmp

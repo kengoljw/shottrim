@@ -3,28 +3,38 @@
 """
 shottrim.py - 精准边缘截图工具
 使用方式：
-  按 Alt+Q -> 全屏蒙层出现 -> 单击图像中心 -> 自动检测边缘 -> 生成选框
-  框内单击确认 -> 截图保存到桌面
+  按 Alt+Q -> 全屏蒙层出现 -> 鼠标选中窗口 -> 自动检测边缘 -> 生成选框
+  框内单击确认 -> 结果写入剪贴板（可选落盘）
 """
 
 import argparse
 import ctypes
+import json
 import os
 import struct
 import subprocess
 import sys
 import time
 import winreg
-
 from ctypes import wintypes
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageGrab, ImageTk
-
+# ---- 依赖自检：启动时一次性给出安装命令，避免运行到一半才报错 ----
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("缺少依赖 numpy，请先运行: python -m pip install numpy")
+try:
+    from PIL import Image, ImageDraw, ImageTk
+except ImportError:
+    sys.exit("缺少依赖 Pillow，请先运行: python -m pip install pillow")
 try:
     import mss
 except ImportError:
     sys.exit("缺少依赖 mss，请先运行: python -m pip install mss")
+try:
+    from scipy import ndimage
+except ImportError:
+    sys.exit("缺少依赖 scipy，请先运行: python -m pip install scipy")
 
 # DPI 感知
 try:
@@ -35,9 +45,10 @@ except Exception:
     except Exception:
         pass
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-dwmapi = ctypes.windll.dwmapi
+# Win32 DLL：use_last_error=True 使 GetLastError 返回真实错误码（修复恒为 0）
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
 
 # Win32 函数原型
 user32.WindowFromPoint.argtypes = [wintypes.POINT]
@@ -65,18 +76,16 @@ user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 user32.LoadIconW.restype = ctypes.c_void_p
 user32.DestroyWindow.argtypes = [ctypes.c_void_p]
 user32.DestroyWindow.restype = ctypes.c_int
-shell32 = ctypes.windll.shell32
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 shell32.Shell_NotifyIconW.argtypes = [ctypes.c_uint, ctypes.c_void_p]
 shell32.Shell_NotifyIconW.restype = ctypes.c_int
-user32.RegisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
-user32.RegisterHotKey.restype = ctypes.c_int
-user32.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
-user32.UnregisterHotKey.restype = ctypes.c_int
 kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = ctypes.c_void_p
 kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
 kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+kernel32.GlobalFree.restype = ctypes.c_void_p
 user32.OpenClipboard.argtypes = [ctypes.c_void_p]
 user32.OpenClipboard.restype = ctypes.c_int
 user32.EmptyClipboard.restype = ctypes.c_int
@@ -87,6 +96,22 @@ user32.RegisterClipboardFormatW.restype = ctypes.c_uint
 user32.GetClipboardData.restype = ctypes.c_void_p
 user32.GetClipboardData.argtypes = [ctypes.c_uint]
 user32.CloseClipboard.restype = ctypes.c_int
+# 单实例锁 + 托盘右键菜单
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+kernel32.CreateMutexW.restype = ctypes.c_void_p
+user32.CreatePopupMenu.restype = ctypes.c_void_p
+user32.AppendMenuW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_wchar_p]
+user32.AppendMenuW.restype = ctypes.c_int
+user32.TrackPopupMenu.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+user32.TrackPopupMenu.restype = ctypes.c_uint
+user32.DestroyMenu.argtypes = [ctypes.c_void_p]
+user32.DestroyMenu.restype = ctypes.c_int
+user32.PostQuitMessage.argtypes = [ctypes.c_int]
+user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+user32.SetForegroundWindow.restype = ctypes.c_int
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = ctypes.c_int
 
 WM_HOTKEY = 0x0312
 HOTKEY_ID = 1
@@ -175,203 +200,32 @@ def get_foreground_window_rect():
     return (rect.left, rect.top, rect.right, rect.bottom)
 
 
-def get_window_under_cursor(sx, sy):
-    """取鼠标正下方的顶层窗口矩形（微信截图的窗口吸附）。
-    
-    用 WindowFromPoint 拿到鼠标下的窗口，再用 GetAncestor(GA_ROOT)
-    升到顶层窗口。这样鼠标在子控件上时，高亮的是整个父窗口。
+def enum_visible_windows():
+    """枚举所有可见顶层窗口，返回虚拟屏幕坐标矩形列表。
+
+    在蒙层创建前调用（否则会抢焦点），供鼠标移动时实时高亮最小窗口。
     """
-    hwnd = user32.WindowFromPoint(wintypes.POINT(sx, sy))
-    if not hwnd:
-        return None
-    # 升到顶层窗口
-    hwnd = user32.GetAncestor(hwnd, 2)  # GA_ROOT
-    if not hwnd:
-        return None
-    # 排除桌面窗口（全屏）
-    v = mss.MSS().monitors[0]
-    screen_area = v["width"] * v["height"]
-    rect = wintypes.RECT()
-    if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) != 0:
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
-    w, h = rect.right - rect.left, rect.bottom - rect.top
-    # 排除全屏桌面和太小的控件
-    if w * h > screen_area * 0.95 or w < 100 or h < 100:
-        return None
-    return (rect.left, rect.top, rect.right, rect.bottom)
+    rects = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_void_p]
+    user32.EnumWindows.restype = ctypes.c_bool
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_bool
 
-
-def window_rect_under(x, y):
-    """取鼠标下的窗口矩形（微信截图式窗口吸附）。
-
-    关键：不要用 GA_ROOT！它会一路升到最顶层窗口（常常是全屏）。
-    直接用 WindowFromPoint 的结果（通常是内容区/图片查看器窗口）。
-    若该矩形过小（一个小控件），才上溯到顶层窗口。
-    """
-    hwnd = user32.WindowFromPoint(wintypes.POINT(x, y))
-    if not hwnd:
-        return None
-    rect = wintypes.RECT()
-    res = dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect))
-    if res != 0:
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
-    r0 = (rect.left, rect.top, rect.right, rect.bottom)
-
-    # 屏幕面积，用于判断矩形是否过小
-    v = mss.MSS().monitors[0]
-    screen_area = v["width"] * v["height"]
-    area0 = (r0[2] - r0[0]) * (r0[3] - r0[1])
-    if area0 >= screen_area * 0.15:
-        return r0
-
-    # 太小则上溯到顶层窗口
-    root = user32.GetAncestor(hwnd, 2)
-    if root and root != hwnd:
-        rr = wintypes.RECT()
-        if dwmapi.DwmGetWindowAttribute(root, 9, ctypes.byref(rr), ctypes.sizeof(rr)) != 0:
-            user32.GetWindowRect(root, ctypes.byref(rr))
-        return (rr.left, rr.top, rr.right, rr.bottom)
-    return r0
-
-
-def foreground_client_rect():
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return None
-    r = wintypes.RECT()
-    if not user32.GetClientRect(hwnd, ctypes.byref(r)):
-        return None
-    p1 = wintypes.POINT(r.left, r.top)
-    p2 = wintypes.POINT(r.right, r.bottom)
-    if not user32.ClientToScreen(hwnd, ctypes.byref(p1)):
-        return None
-    user32.ClientToScreen(hwnd, ctypes.byref(p2))
-    return p1.x, p1.y, p2.x, p2.y
-
-
-def find_content_bounds(img_np, cx, cy, threshold=30, max_expand=800):
-    """边缘检测 + 连通区域分析：找到点击点附近最大的内容区域。
-    
-    策略：
-    1. 先做 Canny 边缘检测，找到图像中的所有边缘
-    2. 从点击点做洪水填充（宽松阈值）
-    3. 找最大的连通区域作为内容边界
-    """
-    from collections import deque
-    from PIL import ImageFilter
-    h, w = img_np.shape[:2]
-    cx = max(0, min(w - 1, cx))
-    cy = max(0, min(h - 1, cy))
-    
-    # 采样背景色（从四角）
-    pad = min(30, h // 5, w // 5)
-    if pad < 1:
-        return (0, 0, w, h)
-    samples = []
-    for y in list(range(0, pad)) + list(range(h - pad, h)):
-        for x in list(range(0, pad)) + list(range(w - pad, w)):
-            if 0 <= y < h and 0 <= x < w:
-                samples.append(img_np[y, x])
-    bg = np.median(samples, axis=0).astype(np.float32)
-    
-    # 用较宽松的阈值判断是否为"背景"
-    # 背景 = 接近白色/灰色/统一的低饱和度颜色
-    def is_bg(px):
-        r, g, b = int(px[0]), int(px[1]), int(px[2])
-        brightness = (r + g + b) / 3.0
-        saturation = max(r, g, b) - min(r, g, b)
-        # 白/灰背景：高亮度 + 低饱和度
-        if brightness > 200 and saturation < 30:
+    def _cb(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
             return True
-        # 或者颜色与背景色中位数接近
-        dr, dg, db = r - bg[0], g - bg[1], b - bg[2]
-        return dr*dr + dg*dg + db*db < (threshold * 2) ** 2
-    
-    # BFS 洪水填充，从点击点向外扩散
-    visited = np.zeros((h, w), dtype=np.bool_)
-    queue = deque([(cy, cx, 0)])
-    visited[cy, cx] = True
-    content_pixels = [(cx, cy)]
-    
-    while queue:
-        y, x, dist = queue.popleft()
-        if dist > max_expand:
-            continue
-        
-        for dy, dx in ((-1,0),(1,0),(0,-1),(0,1)):
-            ny, nx = y + dy, x + dx
-            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx]:
-                visited[ny, nx] = True
-                if not is_bg(img_np[ny, nx]):
-                    content_pixels.append((nx, ny))
-                    queue.append((ny, nx, dist + 1))
-    
-    if not content_pixels:
-        return full_scan_bounds(img_np, threshold)
-    
-    xs = [p[0] for p in content_pixels]
-    ys = [p[1] for p in content_pixels]
-    return (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+        rect = wintypes.RECT()
+        if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) != 0:
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        w, h = rect.right - rect.left, rect.bottom - rect.top
+        if w < 40 or h < 40:
+            return True
+        rects.append((rect.left, rect.top, rect.right, rect.bottom))
+        return True
 
-
-def full_scan_bounds(img_np, threshold=30):
-    """兜底：全图扫描找内容边界。"""
-    h, w = img_np.shape[:2]
-    pad = min(20, h // 5, w // 5)
-    samples = []
-    for y in list(range(0, pad)) + list(range(h - pad, h)):
-        for x in list(range(0, pad)) + list(range(w - pad, w)):
-            if 0 <= y < h and 0 <= x < w:
-                samples.append(img_np[y, x])
-    bg = np.median(samples, axis=0).astype(np.float32)
-    bg_sq = float(threshold) * float(threshold)
-    
-    def is_bg(px):
-        r, g, b = int(px[0]), int(px[1]), int(px[2])
-        dr, dg, db = r - bg[0], g - bg[1], b - bg[2]
-        return dr*dr + dg*dg + db*db < bg_sq
-    
-    mask = np.array([[not is_bg(img_np[y, x]) for x in range(w)] for y in range(h)])
-    ys, xs = np.nonzero(mask)
-    if len(xs) == 0:
-        return (0, 0, w, h)
-    return (xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)
-
-
-
-def auto_inset_to_content(img_np, win_l, win_t, win_r, win_b):
-    """在窗口内找照片矩形边界，返回建议的四边收缩量。
-
-    思路：照片四条边会产生贯穿很长的颜色跳变线。
-    统计每行/列发生跳变的像素数，取强度最高的"长边"位置。
-    找不到明确边界时返回 0（保持窗口原样，交给 ↑↓ 手动调）。
-    """
-    h, w = img_np.shape[:2]
-    l, t = max(0, win_l), max(0, win_t)
-    r, b = min(w, win_r), min(h, win_b)
-    if r - l < 40 or b - t < 40:
-        return 0
-    region = img_np[t:b, l:r].astype(np.int16)
-    bh, bw = region.shape[:2]
-
-    drow = np.abs(np.diff(region, axis=0)).sum(axis=2)  # 水平边缘
-    dcol = np.abs(np.diff(region, axis=1)).sum(axis=2)  # 垂直边缘
-    row_strength = (drow > 12).sum(axis=1)  # 每行跳变列数
-    col_strength = (dcol > 12).sum(axis=0)  # 每列跳变行数
-
-    # 只认"长边"：跳变覆盖 >= 40% 宽度/高度
-    good_rows = np.where(row_strength >= bw * 0.4)[0]
-    good_cols = np.where(col_strength >= bh * 0.4)[0]
-    if len(good_rows) < 2 or len(good_cols) < 2:
-        return 0
-
-    y0, y1 = int(good_rows.min()), int(good_rows.max()) + 1
-    x0, x1 = int(good_cols.min()), int(good_cols.max()) + 1
-    # 只有当检测框明显小于窗口、且形状合理时才采用
-    if (x1 - x0) < bw * 0.9 and (y1 - y0) < bh * 0.9 and (x1 - x0) > bw * 0.2:
-        # 返回四边平均收缩量（对称收缩用）
-        return max(0, min(x0, bw - x1, y0, bh - y1))
-    return 0
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return rects
 
 
 def trim_window_frame(arr, max_trim=12, col_thresh=25, row_thresh=12):
@@ -383,17 +237,23 @@ def trim_window_frame(arr, max_trim=12, col_thresh=25, row_thresh=12):
     h, w = arr.shape[:2]
     if h < 20 or w < 20:
         return (0, 0, w, h)
-    a = arr.astype(np.float64)
+
+    # 只对边缘条带转 float64，避免整图转换（4K 下整图转换约 180ms）
+    m = max_trim + 1  # 多取一列/行，供相邻列/行比较使用
+    left = arr[:, :m].astype(np.float64)
+    right = arr[:, w - m:].astype(np.float64)
+    top = arr[:m, :].astype(np.float64)
+    bottom = arr[h - m:, :].astype(np.float64)
 
     # ---- 左边界 ----
     x0 = 0
-    col0 = a[:, 0].mean(axis=0)
+    col0 = left[:, 0].mean(axis=0)
     for x in range(1, min(max_trim, w - 1)):
-        col = a[:, x].mean(axis=0)
+        col = left[:, x].mean(axis=0)
         if np.abs(col - col0).sum() > col_thresh:
             # 再确认后续列保持稳定（避免停在渐变中）
             if x + 1 < w - 1:
-                col_next = a[:, x + 1].mean(axis=0)
+                col_next = left[:, x + 1].mean(axis=0)
                 if np.abs(col_next - col).sum() < col_thresh * 2:
                     x0 = x
                     break
@@ -403,37 +263,33 @@ def trim_window_frame(arr, max_trim=12, col_thresh=25, row_thresh=12):
 
     # ---- 右边界 ----
     x1 = w
-    col_last = a[:, w - 1].mean(axis=0)
+    col_last = right[:, -1].mean(axis=0)
     for d in range(1, min(max_trim, w - 1)):
-        x = w - 1 - d
-        col = a[:, x].mean(axis=0)
+        idx = m - 1 - d
+        col = right[:, idx].mean(axis=0)
         if np.abs(col - col_last).sum() > col_thresh:
-            if x - 1 >= 0:
-                col_prev = a[:, x - 1].mean(axis=0)
-                if np.abs(col_prev - col).sum() < col_thresh * 2:
-                    x1 = x + 1
-                    break
-            else:
-                x1 = x + 1
+            col_prev = right[:, idx - 1].mean(axis=0)
+            if np.abs(col_prev - col).sum() < col_thresh * 2:
+                x1 = w - d
                 break
 
     # ---- 上边界 ----
     y0 = 0
-    row0 = a[0].mean(axis=0)
+    row0 = top[0].mean(axis=0)
     for y in range(1, min(max_trim, h - 1)):
-        row = a[y].mean(axis=0)
+        row = top[y].mean(axis=0)
         if np.abs(row - row0).sum() > row_thresh:
             y0 = y
             break
 
     # ---- 下边界 ----
     y1 = h
-    row_last = a[h - 1].mean(axis=0)
+    row_last = bottom[-1].mean(axis=0)
     for d in range(1, min(max_trim, h - 1)):
-        y = h - 1 - d
-        row = a[y].mean(axis=0)
+        idx = m - 1 - d
+        row = bottom[idx].mean(axis=0)
         if np.abs(row - row_last).sum() > row_thresh:
-            y1 = y + 1
+            y1 = h - d
             break
 
     if x1 - x0 < 20 or y1 - y0 < 20:
@@ -469,8 +325,10 @@ def find_toolbar_bottom(img_np, max_scan=150, mode_thresh=12,
         keys = (q[:, 0].astype(np.int64) * 4096
                 + q[:, 1].astype(np.int64) * 64
                 + q[:, 2].astype(np.int64))
-        vals, counts = np.unique(keys, return_counts=True)
-        modes[y] = np.median(row[keys == vals[np.argmax(counts)]], axis=0)
+        # np.bincount 比 np.unique 快（O(n)，无排序开销）
+        counts = np.bincount(keys)
+        mode_key = int(np.argmax(counts))
+        modes[y] = np.median(row[keys == mode_key], axis=0)
 
     # 候选：众数色相对基准发生变化的行
     base = modes[0]
@@ -504,64 +362,70 @@ def find_toolbar_bottom(img_np, max_scan=150, mode_thresh=12,
 
 
 
-def find_content_by_variance(img_np, threshold=12):
+def find_content_by_variance(img_np, threshold=30):
     """用局部方差 + 形态学 + 连通区域分析找照片边界。
+
+    为提速，先降采样到 1/4 分辨率（宽高各 1/4）做边界识别，再把坐标映射回原图：
+    - 用 uniform_filter 计算局部方差（比通用卷积快一个量级）
+    - threshold 越大越激进（更多内容被判为背景）
 
     原理：
     1. 计算局部方差（5x5 邻域）
        —— 照片内部：颜色变化大，方差高
        —— 按钮/文字内部：颜色均匀，方差低
-    2. 用高阈值只保留方差高的区域（照片主体）
+    2. 用 threshold 调节的阈值只保留方差高的区域（照片主体）
     3. 形态学闭运算填充照片内部空隙
     4. 连通区域分析只保留最大块
-
-    优点：
-    - 局部方差能区分照片（高方差）和按钮内部（低方差）
-    - 形态学操作连接照片内部的空隙
-    - 连通区域分析排除按钮等小碎片
     """
-    from scipy import ndimage
     h, w = img_np.shape[:2]
     if h < 20 or w < 20:
         return (0, 0, w, h)
 
-    gray = np.mean(img_np.astype(np.float32), axis=2)
+    # 降采样到 1/4 分辨率（4x4 box 平均，避免最近邻混叠），面积降为 1/16
+    ds = 4
+    H, W = h - h % ds, w - w % ds
+    small = np.ascontiguousarray(img_np[:H, :W]).reshape(
+        H // ds, ds, W // ds, ds, 3).mean(axis=(1, 3)).astype(np.float32)
+    sh, sw = small.shape[:2]
+    if sh < 20 or sw < 20:
+        return (0, 0, w, h)
 
-    # 计算局部方差（5x5 邻域）
-    kernel = np.ones((5, 5), dtype=np.float32) / 25.0
-    local_mean = ndimage.convolve(gray, kernel, mode="nearest")
-    local_var = ndimage.convolve(gray ** 2, kernel, mode="nearest") - local_mean ** 2
+    gray = np.mean(small, axis=2)
+
+    # 局部方差：uniform_filter 比 convolve 快很多（缩小图上 3x3 窗口 ≈ 原图 12x12）
+    local_mean = ndimage.uniform_filter(gray, size=3, mode="nearest")
+    local_var = ndimage.uniform_filter(gray ** 2, size=3, mode="nearest") - local_mean ** 2
     local_std = np.sqrt(np.maximum(local_var, 0))
 
-    # 高阈值：只保留方差高的区域（照片主体）
-    thr = np.median(local_std) * 1.5
+    # 阈值随 threshold 增大而升高 → 更激进去背景
+    # threshold=30（默认）时保持约 median*1.5 的旧行为
+    thr = np.median(local_std) * (0.5 + threshold / 30.0)
     mask = (local_std > thr).astype(np.uint8)
 
-    # 形态学闭运算：填充照片内部空隙
-    mask = ndimage.binary_closing(mask, structure=np.ones((15, 15)))
+    # 形态学闭运算：填充照片内部空隙（缩小图上结构核相应缩小）
+    mask = ndimage.binary_closing(mask, structure=np.ones((3, 3)))
 
     # 连通区域分析
     labeled, num = ndimage.label(mask)
     if num == 0:
         return (0, 0, w, h)
 
-    # 找最大的连通区域
     sizes = ndimage.sum(mask, labeled, range(1, num + 1))
     largest = int(np.argmax(sizes)) + 1
     largest_mask = (labeled == largest)
 
-    # 如果最大区域太小，退回全图
-    if sizes[largest - 1] < w * h * 0.1:
+    if sizes[largest - 1] < sh * sw * 0.1:
         return (0, 0, w, h)
 
-    # 找最大区域的边界
     ys, xs = np.nonzero(largest_mask)
     x0, x1 = int(xs.min()), int(xs.max()) + 1
     y0, y1 = int(ys.min()), int(ys.max()) + 1
 
-    if x1 - x0 < 10 or y1 - y0 < 10:
+    if x1 - x0 < 3 or y1 - y0 < 3:
         return (0, 0, w, h)
-    return (x0, y0, x1, y1)
+
+    # 映射回原图坐标
+    return (x0 * ds, y0 * ds, x1 * ds, y1 * ds)
 
 
 
@@ -572,35 +436,6 @@ def background_color(rgb):
     for cy, cx in [(0,0), (0,w-1), (h-1,0), (h-1,w-1)]:
         corners.append(rgb[cy, cx])
     return np.median(corners, axis=0)
-
-
-def content_mask(rgb, bg, threshold):
-    """找与背景色差异大的像素，并用连通组件分析只保留最大块。
-    这样能排除工具栏图标、按钮等小碎片，只保留照片主体。
-    """
-    h, w = rgb.shape[:2]
-    dist = np.linalg.norm(rgb.astype(np.float32) - bg.astype(np.float32), axis=2)
-    mask = dist > threshold
-    # 形态学开运算去小噪点，闭运算填小洞
-    m = Image.fromarray((mask * 255).astype(np.uint8))
-    for _ in range(2):
-        m = m.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
-    for _ in range(2):
-        m = m.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
-    mask = np.array(m) > 127
-
-    # 连通组件分析：只保留面积最大的组件（照片主体）
-    try:
-        from scipy import ndimage
-        labeled, num = ndimage.label(mask)
-        if num > 1:
-            sizes = ndimage.sum(mask, labeled, range(1, num + 1))
-            biggest = int(np.argmax(sizes)) + 1
-            mask = labeled == biggest
-    except Exception:
-        pass  # scipy 不可用时退回原 mask
-    return mask
-
 
 
 def transparent_background(img, bg, threshold):
@@ -625,7 +460,6 @@ def copy_to_clipboard(img):
     同时写入两种格式，保证到处都能粘贴：
     - PNG 注册格式：浏览器（Chrome/Edge/OpenWebUI/微信）粘贴图片用这个
     - CF_DIB：原生 Windows 应用（Office/画图/资源管理器）用这个
-    - CF_BITMAP：部分老程序用这个
 
     PNG 格式保留 alpha 透明通道，浏览器粘贴时背景透明效果正确。
     """
@@ -662,19 +496,18 @@ def copy_to_clipboard(img):
 
     GMEM_MOVEABLE = 0x0002
     CF_DIB = 8
-    CF_BITMAP = 2
 
-    # 注册 PNG / HTML 剪贴板格式
+    # 注册 PNG 剪贴板格式
     fmt_png = user32.RegisterClipboardFormatW("PNG")
-    fmt_html = user32.RegisterClipboardFormatW("HTML Format")
 
-    # ---------- 分配内存并写入 ----------
+    # 分配内存并写入
     def alloc_copy(data):
         hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
         if not hmem:
             raise RuntimeError("GlobalAlloc failed")
         pmem = kernel32.GlobalLock(hmem)
         if not pmem:
+            kernel32.GlobalFree(hmem)
             raise RuntimeError("GlobalLock failed")
         ctypes.memmove(pmem, data, len(data))
         kernel32.GlobalUnlock(hmem)
@@ -683,16 +516,34 @@ def copy_to_clipboard(img):
     hmem_dib = alloc_copy(hdr + dib_data)
     hmem_png = alloc_copy(png_data) if fmt_png else None
 
-    if not user32.OpenClipboard(0):
-        raise RuntimeError("OpenClipboard failed")
+    def free_handles():
+        if hmem_dib:
+            kernel32.GlobalFree(hmem_dib)
+        if hmem_png:
+            kernel32.GlobalFree(hmem_png)
+
+    # 剪贴板可能被其他程序短暂占用，重试打开
+    opened = False
+    for _ in range(5):
+        if user32.OpenClipboard(0):
+            opened = True
+            break
+        time.sleep(0.1)
+    if not opened:
+        free_handles()
+        raise RuntimeError("OpenClipboard failed（剪贴板被占用，重试 5 次仍失败）")
+
+    # SetClipboardData 成功后系统接管句柄；失败则手动释放避免泄漏
     try:
         user32.EmptyClipboard()
-        # PNG（浏览器粘贴图片）
         if hmem_png and fmt_png:
             if not user32.SetClipboardData(fmt_png, hmem_png):
+                kernel32.GlobalFree(hmem_png)
+                hmem_png = None
                 raise RuntimeError("SetClipboardData(PNG) failed")
-        # CF_DIB（原生应用）
         if not user32.SetClipboardData(CF_DIB, hmem_dib):
+            kernel32.GlobalFree(hmem_dib)
+            hmem_dib = None
             raise RuntimeError("SetClipboardData(CF_DIB) failed")
     finally:
         user32.CloseClipboard()
@@ -704,22 +555,18 @@ def copy_to_clipboard(img):
 def select_region(mon):
     """微信截图式：蒙层出现前枚举所有窗口，鼠标移动实时高亮最小窗口，单击确认。"""
     import tkinter as tk
-    LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shottrim.log")
     def log2(msg):
-        try:
-            with open(LOG, "a", encoding="utf-8") as f:
-                f.write(time.strftime("[%H:%M:%S] ") + msg + chr(10))
-        except Exception:
-            pass
+        log_write(msg)
 
     ml, mt = mon["left"], mon["top"]
     mw, mh = mon["width"], mon["height"]
     log2(f"select_region 开始: 显示器 {mw}x{mh}")
 
     # 关键步骤（必须在创建蒙层之前完成，否则会抢焦点）：
-    # 1) 取前台窗口矩形
+    # 1) 枚举所有可见窗口 + 取前台窗口矩形
+    win_rects = enum_visible_windows()
     fg = get_foreground_window_rect()
-    log2(f"前台窗口矩形: {fg}")
+    log2(f"前台窗口矩形: {fg}，枚举到 {len(win_rects)} 个窗口")
 
     # 2) 预先截取整屏快照 —— 保存网页下拉框/右键菜单/悬停提示等瞬时状态
     with mss.MSS() as sct:
@@ -737,7 +584,6 @@ def select_region(mon):
     canvas.pack(fill="both", expand=True)
 
     # 把快照画到画布上（作为背景），再叠半透明遮罩
-    from PIL import ImageTk
     _photo = ImageTk.PhotoImage(snapshot)
     canvas.create_image(0, 0, image=_photo, anchor="nw")
     canvas._photo = _photo   # 防止被 GC
@@ -763,6 +609,21 @@ def select_region(mon):
     def screen_rect_to_canvas(r):
         return (max(0, r[0] - ml), max(0, r[1] - mt),
                 min(mw, r[2] - ml), min(mh, r[3] - mt))
+
+    def window_at(cx, cy):
+        """返回包含 (cx,cy) 的最小窗口（canvas 坐标），无则 None。"""
+        sx, sy = to_screen(cx, cy)
+        best = None
+        best_area = None
+        for r in win_rects:
+            if r[0] <= sx < r[2] and r[1] <= sy < r[3]:
+                area = (r[2] - r[0]) * (r[3] - r[1])
+                if best_area is None or area < best_area:
+                    best = r
+                    best_area = area
+        if best is None:
+            return None
+        return screen_rect_to_canvas(best)
 
     def redraw():
         # 保留快照背景，只清除其余元素
@@ -814,14 +675,21 @@ def select_region(mon):
                 canvas.create_text(x0 + 6, max(y0 - 14, 12), anchor="w", fill="#00e0ff",
                                  font=("Consolas", 11), text=f"{x1-x0} x {y1-y0}")
             canvas.create_text(mw // 2, 30,
-                             text="已识别当前最前窗口  |  单击确认  |  ↑↓ 收缩  |  Esc取消",
+                             text="移动鼠标选择窗口  |  单击确认  |  ↑↓ 收缩  |  Esc取消",
                              fill="white", font=("Microsoft YaHei", 13))
 
     def on_motion(e):
-        # 只跟踪鼠标位置用于十字准星，选框固定为前台窗口
         last_cursor["x"], last_cursor["y"] = e.x, e.y
         if state["dragging"]:
             state["drag_cur"] = (e.x, e.y)
+        else:
+            # 实时高亮鼠标下最小窗口（窗口变化时才重置收缩量）
+            w = window_at(e.x, e.y)
+            if w and w != state["win"]:
+                state["win"] = w
+                state["inset"] = 0
+                state["hover"] = w
+                state["box"] = w
         redraw()
 
     def on_press(e):
@@ -910,13 +778,8 @@ def select_region(mon):
 
 
 def do_capture(args):
-    _LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shottrim.log")
     def _log(msg):
-        try:
-            with open(_LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(time.strftime("[%H:%M:%S] ") + str(msg) + chr(10))
-        except Exception:
-            pass
+        log_write(msg)
 
     if getattr(args, "delay", 0) and args.delay > 0:
         time.sleep(args.delay)
@@ -934,7 +797,7 @@ def do_capture(args):
         margin = args.margin
         sel_mode = "window"
         snapshot = None
-    elif getattr(args, "interactive", False) or True:
+    else:
         # 直接在本进程内跑 tkinter 蒙层（pythonw 下可正常工作）
         # 不再启动子进程，避免启动开销导致慢
         mon = monitor_containing(*cursor_pos())
@@ -1000,25 +863,32 @@ def do_capture(args):
         # 拖拽模式：保留原始像素（不做透明化），用户已明确指定范围
         rgba_out = rgb_out.convert("RGBA")
     else:
-        rgba_out = transparent_background(
-            img, background_color(np.asarray(img)), args.threshold).crop((x0, y0, x1, y1))
+        # 背景色取整图四角（窗口背景在内容框外），透明化只对裁剪后的图做
+        bg = background_color(np.asarray(img))
+        rgba_out = transparent_background(rgb_out, bg, args.threshold)
 
     out = rgba_out if args.transparent else rgb_out
-    copy_to_clipboard(out)
-    print(f"已复制到剪贴板 ({out.width} x {out.height})")
+    path = None
+    if getattr(args, "out", None):
+        out.save(args.out)
+        path = args.out
+        print(f"已保存到 {args.out}")
+    if getattr(args, "clipboard", True):
+        copy_to_clipboard(out)
+        print(f"已复制到剪贴板 ({out.width} x {out.height})")
 
-    return out, None
+    return out, path
 
 
 def run_daemon(args):
-    LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shottrim.log")
-
     def log(msg):
-        try:
-            with open(LOG, "a", encoding="utf-8") as f:
-                f.write(time.strftime("[%H:%M:%S] ") + msg + "\n")
-        except Exception:
-            pass
+        log_write(msg)
+
+    # 单实例锁：已驻留则直接退出，避免重复注册抢走 Ctrl+Alt+Q
+    kernel32.CreateMutexW(None, False, "Global\\Shottrim_SingleInstance")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        print("Shottrim 已在后台运行。右键托盘图标可退出。")
+        sys.exit(0)
 
     try:
         mods, vk = parse_hotkey(args.hotkey)
@@ -1038,13 +908,16 @@ def run_daemon(args):
     tray = Tray()
     tray.add()
     print(f"Shottrim 已驻留后台。快捷键: {format_hotkey(mods, vk)}")
-    print("按下快捷键 -> 弹出选框 -> 确认 -> 保存到桌面")
+    print("按下快捷键 -> 弹出选框 -> 确认 -> 复制到剪贴板")
 
     msg = wintypes.MSG()
     try:
         while True:
             ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-            if ret <= 0:
+            if ret == -1:
+                log(f"GetMessageW 出错（错误码 {ctypes.get_last_error()}），退出驻留")
+                break
+            if ret == 0:
                 break
             if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
                 log("收到热键，开始截图")
@@ -1053,7 +926,7 @@ def run_daemon(args):
                     if res:
                         out, path = res
                         log(f"截图完成 {out.width}x{out.height}")
-                        tray.balloon("Shottrim", f"已保存到桌面 ({out.width}×{out.height})")
+                        tray.balloon("Shottrim", f"已复制到剪贴板 ({out.width}×{out.height})")
                     else:
                         log("截图取消或未识别到内容")
                 except BaseException as e:
@@ -1064,11 +937,10 @@ def run_daemon(args):
                         tray.balloon("Shottrim", f"截图失败：{e}")
                     except Exception:
                         pass
-                    try:
-                        with open(LOG, "a", encoding="utf-8") as f:
-                            f.write(tb)
-                    except Exception:
-                        pass
+                    log_write(tb)
+            elif (msg.hwnd == tray.hwnd and msg.message == Tray.WM_TRAYICON
+                  and msg.lParam in (0x0205, 0x007B)):  # WM_RBUTTONUP / WM_CONTEXTMENU
+                tray.show_menu()
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
     finally:
@@ -1077,10 +949,13 @@ def run_daemon(args):
 
 
 class Tray:
+    NIF_MESSAGE = 0x1
     NIF_ICON = 0x2
     NIF_TIP = 0x4
     NIF_INFO = 0x10
     NIIF_INFO = 0x1
+    WM_TRAYICON = 0x8001  # WM_APP + 1
+    MENU_EXIT = 1
 
     def __init__(self):
         self.hwnd = None
@@ -1095,7 +970,8 @@ class Tray:
             nid.cbSize = ctypes.sizeof(nid)
             nid.hWnd = self.hwnd
             nid.uID = 1
-            nid.uFlags = self.NIF_ICON | self.NIF_TIP
+            nid.uFlags = self.NIF_ICON | self.NIF_TIP | self.NIF_MESSAGE
+            nid.uCallbackMessage = self.WM_TRAYICON
             nid.hIcon = user32.LoadIconW(None, 32512)
             nid.szTip = "Shottrim"
             if not shell32.Shell_NotifyIconW(0, ctypes.byref(nid)):
@@ -1104,6 +980,24 @@ class Tray:
             self.ok = True
         except Exception:
             pass
+
+    def show_menu(self):
+        """右键菜单：退出。"""
+        if not self.hwnd:
+            return
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        user32.AppendMenuW(menu, 0x0000, self.MENU_EXIT, "退出 Shottrim")
+        # 让菜单获得前台焦点，否则点击外部无法收起
+        user32.SetForegroundWindow(self.hwnd)
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        # TPM_RIGHTBUTTON | TPM_RETURNCMD：右键菜单并返回选中项
+        cmd = user32.TrackPopupMenu(menu, 0x0002 | 0x0100, pt.x, pt.y, 0, self.hwnd, None)
+        user32.DestroyMenu(menu)
+        if cmd == self.MENU_EXIT:
+            user32.PostQuitMessage(0)
 
     def balloon(self, title, message):
         if not self.ok:
@@ -1152,21 +1046,92 @@ class Tray:
         return NOTIFYICONDATAW
 
 
+DEFAULT_CONFIG = {
+    "hotkey": "alt+q",
+    "threshold": 30,
+    "margin": 0,
+    "transparent": True,
+    "clipboard": True,
+    "out": None,
+}
+
+
+def _appdata_dir():
+    """用户数据目录：优先 %APPDATA%（装到只读目录时也能写），失败回退脚本目录。"""
+    base = os.environ.get("APPDATA") or os.path.dirname(os.path.abspath(__file__))
+    d = os.path.join(base, "Shottrim")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        d = os.path.dirname(os.path.abspath(__file__))
+    return d
+
+
+def _config_path():
+    return os.path.join(_appdata_dir(), "config.json")
+
+
+def _log_path():
+    base = os.environ.get("LOCALAPPDATA") or os.path.dirname(os.path.abspath(__file__))
+    d = os.path.join(base, "Shottrim")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        d = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(d, "shottrim.log")
+
+
+def log_write(msg):
+    """写日志（带时间戳，超过 1MB 轮转备份）。"""
+    try:
+        p = _log_path()
+        if os.path.exists(p) and os.path.getsize(p) > 1_000_000:
+            try:
+                os.replace(p, p + ".1")
+            except Exception:
+                pass
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("[%H:%M:%S] ") + str(msg) + "\n")
+    except Exception:
+        pass
+
+
+def load_config():
+    """读取配置文件；文件缺失或损坏时回退默认值。"""
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(_config_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for k in DEFAULT_CONFIG:
+                if k in data:
+                    cfg[k] = data[k]
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    """把当前生效配置写入 config.json（install-autostart 时持久化）。"""
+    try:
+        payload = {k: cfg.get(k, DEFAULT_CONFIG[k]) for k in DEFAULT_CONFIG}
+        with open(_config_path(), "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
 def install_autostart(args):
+    # 持久化当前生效配置，daemon 启动时读取
+    save_config(vars(args))
     script = os.path.abspath(__file__)
     exe_dir = os.path.dirname(sys.executable)
     pyw = os.path.join(exe_dir, "pythonw.exe")
     if not os.path.exists(pyw):
         pyw = sys.executable
 
-    daemon_args = ["--daemon", "--hotkey", args.hotkey,
-                   "--threshold", str(args.threshold), "--margin", str(args.margin)]
-
-    def q(a):
-        return '"' + a + '"' if (" " in a or not a) else a
-
-    argline = " ".join(q(a) for a in daemon_args)
-    cmd = f'"{pyw}" "{script}" {argline}'
+    # 只传 --daemon，其余参数从 shottrim.json 读取，避免参数散落在 vbs 里
+    cmd = f'"{pyw}" "{script}" --daemon'
     vbs = f'Set ws = CreateObject("WScript.Shell")\nws.Run "{cmd.replace(chr(34), chr(34) * 2)}", 0, False\n'
     vbs_path = os.path.join(os.path.dirname(script), "shottrim_daemon.vbs")
     with open(vbs_path, "w", encoding="utf-8") as f:
@@ -1207,26 +1172,32 @@ def uninstall_autostart():
 
 
 def main():
+    cfg = load_config()
     ap = argparse.ArgumentParser(description="精准边缘截图工具")
     ap.add_argument("--rect", nargs=4, type=int, metavar=("X", "Y", "W", "H"),
                     help="直接指定区域")
     ap.add_argument("--delay", type=float, default=0, help="弹出前等待秒数")
-    ap.add_argument("--threshold", type=float, default=30,
-                    help="背景色判定容差（默认 30，越大越激进）")
-    ap.add_argument("--margin", type=int, default=0, help="内容四周额外边距")
+    ap.add_argument("--threshold", type=float, default=argparse.SUPPRESS,
+                    help=f"背景色判定容差（默认 {cfg['threshold']}，越大越激进）")
+    ap.add_argument("--margin", type=int, default=argparse.SUPPRESS,
+                    help=f"内容四周额外边距（默认 {cfg['margin']}）")
     ap.add_argument("--transparent", action=argparse.BooleanOptionalAction,
-                    default=True, help="背景做成透明 PNG")
+                    default=argparse.SUPPRESS, help="背景做成透明 PNG")
     ap.add_argument("--clipboard", action=argparse.BooleanOptionalAction,
-                    default=True, help="复制到剪贴板")
+                    default=argparse.SUPPRESS, help="复制到剪贴板")
+    ap.add_argument("--out", default=argparse.SUPPRESS, help="保存图片到指定路径")
     ap.add_argument("--daemon", action="store_true", help="后台驻留")
-    ap.add_argument("--hotkey", default="alt+q", help="全局快捷键（默认 alt+q）")
+    ap.add_argument("--hotkey", default=argparse.SUPPRESS,
+                    help=f"全局快捷键（默认 {cfg['hotkey']}）")
     ap.add_argument("--auto", action="store_true", help="自动截取前台窗口")
-    ap.add_argument("--interactive", action="store_true",
-                    help="交互模式（子进程专用）")
-    ap.add_argument("--tmp", default="", help="临时文件路径")
     ap.add_argument("--install-autostart", action="store_true", help="注册开机自启")
     ap.add_argument("--uninstall-autostart", action="store_true", help="移除开机自启")
     args = ap.parse_args()
+
+    # 命令行未显式指定的参数，回落到配置文件
+    for k, v in cfg.items():
+        if not hasattr(args, k):
+            setattr(args, k, v)
 
     if args.uninstall_autostart:
         uninstall_autostart()
