@@ -200,34 +200,6 @@ def get_foreground_window_rect():
     return (rect.left, rect.top, rect.right, rect.bottom)
 
 
-def enum_visible_windows():
-    """枚举所有可见顶层窗口，返回虚拟屏幕坐标矩形列表。
-
-    在蒙层创建前调用（否则会抢焦点），供鼠标移动时实时高亮最小窗口。
-    """
-    rects = []
-    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_void_p]
-    user32.EnumWindows.restype = ctypes.c_bool
-    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
-    user32.IsWindowVisible.restype = ctypes.c_bool
-
-    def _cb(hwnd, _):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        rect = wintypes.RECT()
-        if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) != 0:
-            user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        w, h = rect.right - rect.left, rect.bottom - rect.top
-        if w < 40 or h < 40:
-            return True
-        rects.append((rect.left, rect.top, rect.right, rect.bottom))
-        return True
-
-    user32.EnumWindows(WNDENUMPROC(_cb), 0)
-    return rects
-
-
 def trim_window_frame(arr, max_trim=12, col_thresh=25, row_thresh=12):
     """去掉窗口截图四边的边框/阴影，返回 (x0, y0, x1, y1)。
 
@@ -596,10 +568,9 @@ def select_region(mon):
     log2(f"select_region 开始: 显示器 {mw}x{mh}")
 
     # 关键步骤（必须在创建蒙层之前完成，否则会抢焦点）：
-    # 1) 枚举所有可见窗口 + 取前台窗口矩形
-    win_rects = enum_visible_windows()
+    # 只识别最前端（前台）窗口，不再枚举所有窗口逐帧高亮
     fg = get_foreground_window_rect()
-    log2(f"前台窗口矩形: {fg}，枚举到 {len(win_rects)} 个窗口")
+    log2(f"前台窗口矩形: {fg}")
 
     # 2) 预先截取整屏快照 —— 保存网页下拉框/右键菜单/悬停提示等瞬时状态
     with mss.MSS() as sct:
@@ -638,25 +609,6 @@ def select_region(mon):
 
     def to_screen(cx, cy):
         return cx + ml, cy + mt
-
-    def screen_rect_to_canvas(r):
-        return (max(0, r[0] - ml), max(0, r[1] - mt),
-                min(mw, r[2] - ml), min(mh, r[3] - mt))
-
-    def window_at(cx, cy):
-        """返回包含 (cx,cy) 的最小窗口（canvas 坐标），无则 None。"""
-        sx, sy = to_screen(cx, cy)
-        best = None
-        best_area = None
-        for r in win_rects:
-            if r[0] <= sx < r[2] and r[1] <= sy < r[3]:
-                area = (r[2] - r[0]) * (r[3] - r[1])
-                if best_area is None or area < best_area:
-                    best = r
-                    best_area = area
-        if best is None:
-            return None
-        return screen_rect_to_canvas(best)
 
     def redraw():
         # 保留快照背景，只清除其余元素
@@ -697,7 +649,7 @@ def select_region(mon):
             canvas.create_text(x0 + 6, max(y0 - 14, 12), anchor="w", fill="#00e0ff",
                              font=("Consolas", 11), text=f"{x1-x0} x {y1-y0}")
             canvas.create_text(mw // 2, mh - 44,
-                             text=f"单击确认  |  按住拖拽可自选区域  |  ↑↓ 向内收缩({state['inset']}px)  |  Esc取消",
+                             text=f"单击确认最前端窗口  |  按住拖拽可自选区域  |  ↑↓ 向内收缩({state['inset']}px)  |  Esc取消",
                              fill="#aaa", font=("Microsoft YaHei", 10))
         else:
             # 实时高亮鼠标下最小窗口（微信的悬停预览）
@@ -708,21 +660,13 @@ def select_region(mon):
                 canvas.create_text(x0 + 6, max(y0 - 14, 12), anchor="w", fill="#00e0ff",
                                  font=("Consolas", 11), text=f"{x1-x0} x {y1-y0}")
             canvas.create_text(mw // 2, 30,
-                             text="移动鼠标选择窗口  |  单击确认  |  ↑↓ 收缩  |  Esc取消",
+                             text="未识别到窗口，请按住拖拽自选区域  |  Esc取消",
                              fill="white", font=("Microsoft YaHei", 13))
 
     def on_motion(e):
         last_cursor["x"], last_cursor["y"] = e.x, e.y
         if state["dragging"]:
             state["drag_cur"] = (e.x, e.y)
-        else:
-            # 实时高亮鼠标下最小窗口（窗口变化时才重置收缩量）
-            w = window_at(e.x, e.y)
-            if w and w != state["win"]:
-                state["win"] = w
-                state["inset"] = 0
-                state["hover"] = w
-                state["box"] = w
         redraw()
 
     def on_press(e):
