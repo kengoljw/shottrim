@@ -24,7 +24,7 @@ try:
 except ImportError:
     sys.exit("缺少依赖 numpy，请先运行: python -m pip install numpy")
 try:
-    from PIL import Image, ImageDraw, ImageTk
+    from PIL import Image, ImageTk
 except ImportError:
     sys.exit("缺少依赖 Pillow，请先运行: python -m pip install pillow")
 try:
@@ -438,20 +438,53 @@ def background_color(rgb):
     return np.median(corners, axis=0)
 
 
+def background_color_ring(img_np, box, band=16):
+    """从内容框外一圈采样背景色（左右边带为主，避开顶部工具栏/标题栏）。
+
+    四角采样可能取到深色标题栏导致背景色判断错误，这里改从内容框左右两侧
+    的边带取中位色，更贴近真实窗口背景。边带为空（内容贴边）时回退四角。
+    """
+    h, w = img_np.shape[:2]
+    x0, y0, x1, y1 = box
+    left = img_np[:, max(0, x0 - band):x0].reshape(-1, 3)
+    right = img_np[:, x1:min(w, x1 + band)].reshape(-1, 3)
+    parts = [p for p in (left, right) if p.size]
+    if not parts:
+        return background_color(img_np)
+    return np.median(np.concatenate(parts, axis=0), axis=0)
+
+
 def transparent_background(img, bg, threshold):
-    h, w = img.size
+    """把与图像边界连通的、颜色接近背景色的区域设为透明（alpha=0）。
+
+    用 scipy 连通域分析替代 PIL floodfill：Pillow 13 的 floodfill 对
+    fromarray 生成的图像不生效，会导致背景永远不透明（白边带残留）。
+    """
     rgb = np.asarray(img.convert("RGB"))
-    dist = np.linalg.norm(rgb.astype(np.float32) - bg.astype(np.float32), axis=2)
-    is_content = (dist > threshold).astype(np.uint8) * 255
-    work = np.pad(is_content, 1, mode="constant", constant_values=0)
-    work_img = Image.fromarray(work)
-    ImageDraw.floodfill(work_img, (0, 0), 1, thresh=0)
-    filled = np.asarray(work_img)
-    border_bg = (filled == 1)
+    bg_mask = np.linalg.norm(rgb.astype(np.float32) - bg.astype(np.float32), axis=2) <= threshold
+    labeled, _ = ndimage.label(bg_mask)
+    if labeled.max() == 0:
+        return img.convert("RGBA")
+    border = np.concatenate([labeled[0, :], labeled[-1, :], labeled[:, 0], labeled[:, -1]])
+    border_labels = set(int(x) for x in border if x != 0)
+    border_bg = np.isin(labeled, list(border_labels))
     alpha = np.where(border_bg, 0, 255).astype(np.uint8)
     rgba = img.convert("RGBA")
-    rgba.putalpha(Image.fromarray(alpha[1:-1, 1:-1], mode="L"))
+    rgba.putalpha(Image.fromarray(alpha, mode="L"))
     return rgba
+
+
+def crop_transparent_borders(rgba):
+    """裁掉四周完全透明的边带，返回 PIL Image（无透明边带时原样返回）。"""
+    a = np.asarray(rgba)
+    alpha = a[:, :, 3]
+    if alpha.min() >= 255:
+        return rgba
+    rows = np.where(alpha.any(axis=1))[0]
+    cols = np.where(alpha.any(axis=0))[0]
+    if rows.size == 0 or cols.size == 0:
+        return rgba
+    return rgba.crop((int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1))
 
 
 def copy_to_clipboard(img):
@@ -833,6 +866,7 @@ def do_capture(args):
     if sel_mode == "drag":
         # 拖拽模式：用户已精确指定区域，直接用原图，不再做边缘识别
         x0, y0, x1, y1 = 0, 0, img.width, img.height
+        content_box = (0, 0, img.width, img.height)
         _log("拖拽模式: 使用原始矩形 %sx%s" % (img.width, img.height))
     else:
         # 窗口模式：先去边框，再识别顶部栏 + 内容边缘
@@ -857,15 +891,18 @@ def do_capture(args):
         y0 = max(0, y0 - args.margin)
         x1 = min(img.width, x1 + args.margin)
         y1 = min(img.height, y1 + args.margin)
+        content_box = (x0, y0, x1, y1)
 
     rgb_out = img.crop((x0, y0, x1, y1))
     if sel_mode == "drag":
         # 拖拽模式：保留原始像素（不做透明化），用户已明确指定范围
         rgba_out = rgb_out.convert("RGBA")
     else:
-        # 背景色取整图四角（窗口背景在内容框外），透明化只对裁剪后的图做
-        bg = background_color(np.asarray(img))
+        # 背景色取内容框外一圈（避开深色标题栏），透明化只对裁剪后的图做
+        bg = background_color_ring(np.asarray(img), content_box)
         rgba_out = transparent_background(rgb_out, bg, args.threshold)
+        # 裁掉四周完全透明的边带，让 PNG 只包含内容
+        rgba_out = crop_transparent_borders(rgba_out)
 
     out = rgba_out if args.transparent else rgb_out
     path = None
