@@ -938,7 +938,7 @@ def run_daemon(args):
                     except Exception:
                         pass
                     log_write(tb)
-            elif (msg.hwnd == tray.hwnd and msg.message == Tray.WM_TRAYICON
+            elif (msg.hWnd == tray.hwnd and msg.message == Tray.WM_TRAYICON
                   and msg.lParam in (0x0205, 0x007B)):  # WM_RBUTTONUP / WM_CONTEXTMENU
                 tray.show_menu()
             user32.TranslateMessage(ctypes.byref(msg))
