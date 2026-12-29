@@ -441,6 +441,19 @@ def transparent_background(img, bg, threshold):
     border_labels = set(int(x) for x in border if x != 0)
     border_bg = np.isin(labeled, list(border_labels))
     alpha = np.where(border_bg, 0, 255).astype(np.uint8)
+
+    # 只保留面积最大的不透明主体：悬浮控件按钮、角标、水印等零星小块
+    # 与背景不连通，不会被上面的透明化去掉，这里作为杂项清掉。
+    opaque = alpha > 0
+    comps, n = ndimage.label(opaque)
+    if n > 1:
+        areas = ndimage.sum(opaque, comps, range(1, n + 1))
+        largest = int(np.argmax(areas)) + 1
+        largest_area = areas[largest - 1]
+        for i in range(1, n + 1):
+            if i != largest and areas[i - 1] < largest_area * 0.05:
+                alpha[comps == i] = 0
+
     rgba = img.convert("RGBA")
     rgba.putalpha(Image.fromarray(alpha, mode="L"))
     return rgba
