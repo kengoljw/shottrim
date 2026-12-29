@@ -442,7 +442,7 @@ def transparent_background(img, bg, threshold):
     border_bg = np.isin(labeled, list(border_labels))
     alpha = np.where(border_bg, 0, 255).astype(np.uint8)
 
-    # 只保留面积最大的不透明主体：悬浮控件按钮、角标、水印等零星小块
+    # 只保留面积最大的不透明主体：悬浮控件按钮、角标、水印、底部命令栏等
     # 与背景不连通，不会被上面的透明化去掉，这里作为杂项清掉。
     opaque = alpha > 0
     comps, n = ndimage.label(opaque)
@@ -450,8 +450,23 @@ def transparent_background(img, bg, threshold):
         areas = ndimage.sum(opaque, comps, range(1, n + 1))
         largest = int(np.argmax(areas)) + 1
         largest_area = areas[largest - 1]
+        hh, ww = alpha.shape
+        slices = ndimage.find_objects(comps)
         for i in range(1, n + 1):
-            if i != largest and areas[i - 1] < largest_area * 0.05:
+            if i == largest:
+                continue
+            sl = slices[i - 1]
+            y0, y1 = sl[0].start, sl[0].stop
+            x0, x1 = sl[1].start, sl[1].stop
+            ch, cw = y1 - y0, x1 - x0
+            # 底部横向长条（命令栏/工具栏）：贴底、很宽、较矮
+            is_bottom_bar = (
+                y1 >= hh - 2
+                and cw >= ww * 0.6
+                and ch <= hh * 0.25
+                and (y0 + y1) / 2 >= hh * 0.7
+            )
+            if areas[i - 1] < largest_area * 0.15 or is_bottom_bar:
                 alpha[comps == i] = 0
 
     rgba = img.convert("RGBA")
